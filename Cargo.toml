@@ -13,5 +13,15 @@ path = "src/main.rs"
 name = "rustos_image"
 path = "src/lib.rs"
 
+[dependencies]
+# The RUSTFS partition type GUID + GPT parsing (Batch 15): the
+# append step below must agree with the kernel's partition parser
+# (`rustos-storage`), not carry a second copy of the GUID.
+rustos-storage = { path = "../rustos-storage" }
+
+[dev-dependencies]
+# Host tests seed a real rustfs image for the append step.
+rustos-fs = { path = "../rustos-fs" }
+
 [profile.release]
 debug = false

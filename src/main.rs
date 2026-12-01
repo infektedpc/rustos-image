@@ -1,4 +1,7 @@
-use rustos_image::{build_image, inspect_image, ImageOptions, PartitionScheme};
+use rustos_image::{
+    append_rustfs_partition, build_image, build_rustfs_disk, inspect_image, ImageOptions,
+    PartitionScheme,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -6,7 +9,9 @@ fn usage() -> &'static str {
     "rustos-image — build/inspect RustOS disk images\n\n\
      USAGE:\n  \
      rustos-image build --kernel <elf> --out <disk.img> [--size-mb 64] [--partition gpt|mbr]\n  \
-     rustos-image inspect <disk.img>\n"
+     rustos-image inspect <disk.img>\n  \
+     rustos-image append-rustfs --image <disk.img> --rustfs <rustfs.img>\n  \
+     rustos-image build-rustfs-disk --rustfs <rustfs.img> --out <disk-riscv.img>\n"
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -105,6 +110,84 @@ fn main() -> ExitCode {
                     for f in &rep.esp_files {
                         println!("  {}", f);
                     }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "append-rustfs" => {
+            // Batch 15: grow a GPT disk with a RUSTFS partition
+            // (the kernel's writable root fs). The image keeps
+            // booting from its ESP — only the backup GPT moves.
+            let image = match flag_value(&args[2..], "--image") {
+                Some(v) => PathBuf::from(v),
+                None => {
+                    eprintln!("error: append-rustfs requires --image <disk.img>");
+                    eprint!("{}", usage());
+                    return ExitCode::from(2);
+                }
+            };
+            let rustfs = match flag_value(&args[2..], "--rustfs") {
+                Some(v) => PathBuf::from(v),
+                None => {
+                    eprintln!("error: append-rustfs requires --rustfs <rustfs.img>");
+                    eprint!("{}", usage());
+                    return ExitCode::from(2);
+                }
+            };
+            match append_rustfs_partition(&image, &rustfs) {
+                Ok(info) => {
+                    println!(
+                        "appended RUSTFS partition LBA {}-{} ({} sectors) to {}; new size {} bytes ({} sectors)",
+                        info.first_lba,
+                        info.last_lba,
+                        info.sectors,
+                        image.display(),
+                        info.size_bytes,
+                        info.total_sectors
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "build-rustfs-disk" => {
+            // Phase 5: a GPT disk whose only partition is a RUSTFS
+            // image — the riscv64 disk (no ESP: QEMU `virt` boots
+            // the kernel directly with `-kernel`).
+            let rustfs = match flag_value(&args[2..], "--rustfs") {
+                Some(v) => PathBuf::from(v),
+                None => {
+                    eprintln!("error: build-rustfs-disk requires --rustfs <rustfs.img>");
+                    eprint!("{}", usage());
+                    return ExitCode::from(2);
+                }
+            };
+            let out = match flag_value(&args[2..], "--out") {
+                Some(v) => PathBuf::from(v),
+                None => {
+                    eprintln!("error: build-rustfs-disk requires --out <disk-riscv.img>");
+                    eprint!("{}", usage());
+                    return ExitCode::from(2);
+                }
+            };
+            match build_rustfs_disk(&rustfs, &out) {
+                Ok(info) => {
+                    println!(
+                        "built {} ({} bytes, {} sectors): RUSTFS partition LBA {}-{} ({} sectors)",
+                        out.display(),
+                        info.size_bytes,
+                        info.total_sectors,
+                        info.first_lba,
+                        info.last_lba,
+                        info.sectors
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {

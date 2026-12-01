@@ -32,6 +32,11 @@ pub const ESP_TYPE_GUID: [u8; 16] = [
 pub const ESP_UNIQUE_GUID: [u8; 16] = [
     0x52, 0x55, 0x53, 0x54, 0x4f, 0x53, 0x2d, 0x45, 0x53, 0x50, 0x2d, 0x30, 0x30, 0x30, 0x30, 0x31,
 ];
+/// Deterministic unique GUID for the RUSTFS partition entry
+/// (Batch 15): "RUSTOS-DATA-0001" as bytes, like the ESP's.
+pub const RUSTFS_UNIQUE_GUID: [u8; 16] = [
+    0x52, 0x55, 0x53, 0x54, 0x4f, 0x53, 0x2d, 0x44, 0x41, 0x54, 0x41, 0x2d, 0x30, 0x30, 0x30, 0x31,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionScheme {
@@ -292,27 +297,51 @@ fn write_mbr_partition(img: &mut [u8], esp_sectors: u64) {
     img[..SECTOR_SIZE].copy_from_slice(&mbr);
 }
 
-fn write_gpt(img: &mut [u8], total_sectors: u64, esp_start: u64, esp_end: u64) {
+/// One GPT partition entry: the fields [`write_gpt_entries`]
+/// writes into the entry array (type + unique GUIDs, LBA range,
+/// name).
+struct GptEntry {
+    type_guid: [u8; 16],
+    unique_guid: [u8; 16],
+    first_lba: u64,
+    last_lba: u64,
+    name: &'static str,
+}
+
+/// Write the primary + backup GPT (headers + entry arrays) into
+/// `img` for a disk of `total_sectors`, with `entries` as the
+/// partition list (entry 0 first) and `disk_guid` as the disk GUID
+/// both headers carry. The entries occupy LBA 2..33 (primary) and
+/// the last 32 sectors (backup); the headers sit at LBA 1 and the
+/// last sector. `img` must be exactly `total_sectors * 512`
+/// bytes, zero-filled outside what this writes.
+fn write_gpt_entries(
+    img: &mut [u8],
+    total_sectors: u64,
+    disk_guid: [u8; 16],
+    entries: &[GptEntry],
+) {
     let entries_bytes = (GPT_NUM_ENTRIES * GPT_ENTRY_SIZE) as usize;
-    let mut entries = vec![0u8; entries_bytes];
-    // Entry 0: ESP
-    entries[0..16].copy_from_slice(&ESP_TYPE_GUID);
-    entries[16..32].copy_from_slice(&ESP_UNIQUE_GUID);
-    put_u64(&mut entries, 32, esp_start);
-    put_u64(&mut entries, 40, esp_end);
-    put_u64(&mut entries, 48, 0); // attributes
-    let name_utf16: Vec<u8> = "EFI System"
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    entries[56..56 + name_utf16.len()].copy_from_slice(&name_utf16);
-    let entries_crc = crc32_ieee(&entries);
+    let mut entry_bytes = vec![0u8; entries_bytes];
+    for (i, e) in entries.iter().enumerate() {
+        let off = i * GPT_ENTRY_SIZE as usize;
+        let slot = &mut entry_bytes[off..off + GPT_ENTRY_SIZE as usize];
+        slot[0..16].copy_from_slice(&e.type_guid);
+        slot[16..32].copy_from_slice(&e.unique_guid);
+        put_u64(slot, 32, e.first_lba);
+        put_u64(slot, 40, e.last_lba);
+        put_u64(slot, 48, 0); // attributes
+        let name_utf16: Vec<u8> =
+            e.name.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        slot[56..56 + name_utf16.len()].copy_from_slice(&name_utf16);
+    }
+    let entries_crc = crc32_ieee(&entry_bytes);
     // Primary entries at LBA 2..33
     let eoff = GPT_ENTRIES_LBA as usize * SECTOR_SIZE;
-    img[eoff..eoff + entries_bytes].copy_from_slice(&entries);
+    img[eoff..eoff + entries_bytes].copy_from_slice(&entry_bytes);
     // Backup entries at last-32 .. last-1
     let boff = (total_sectors - 33) as usize * SECTOR_SIZE;
-    img[boff..boff + entries_bytes].copy_from_slice(&entries);
+    img[boff..boff + entries_bytes].copy_from_slice(&entry_bytes);
 
     let make_header = |my_lba: u64, alt_lba: u64, part_lba: u64| -> Vec<u8> {
         let mut h = vec![0u8; SECTOR_SIZE];
@@ -325,7 +354,7 @@ fn write_gpt(img: &mut [u8], total_sectors: u64, esp_start: u64, esp_end: u64) {
         put_u64(&mut h, 32, alt_lba);
         put_u64(&mut h, 40, GPT_FIRST_USABLE_LBA);
         put_u64(&mut h, 48, total_sectors - 34);
-        h[56..72].copy_from_slice(&ESP_UNIQUE_GUID);
+        h[56..72].copy_from_slice(&disk_guid);
         put_u64(&mut h, 72, part_lba);
         put_u32(&mut h, 80, GPT_NUM_ENTRIES as u32);
         put_u32(&mut h, 84, GPT_ENTRY_SIZE as u32);
@@ -339,6 +368,23 @@ fn write_gpt(img: &mut [u8], total_sectors: u64, esp_start: u64, esp_end: u64) {
     let backup = make_header(total_sectors - 1, 1, total_sectors - 33);
     let boff_h = (total_sectors - 1) as usize * SECTOR_SIZE;
     img[boff_h..boff_h + SECTOR_SIZE].copy_from_slice(&backup);
+}
+
+/// The ESP-only GPT writer `build_image` uses: one entry (the
+/// ESP), the ESP's GUID as the disk GUID.
+fn write_gpt(img: &mut [u8], total_sectors: u64, esp_start: u64, esp_end: u64) {
+    write_gpt_entries(
+        img,
+        total_sectors,
+        ESP_UNIQUE_GUID,
+        &[GptEntry {
+            type_guid: ESP_TYPE_GUID,
+            unique_guid: ESP_UNIQUE_GUID,
+            first_lba: esp_start,
+            last_lba: esp_end,
+            name: "EFI System",
+        }],
+    );
 }
 
 /// Build the image described by `opts`. Returns layout info.
@@ -395,8 +441,297 @@ pub fn build_image(opts: &ImageOptions) -> Result<ImageInfo, String> {
     })
 }
 
-/// Next cluster in a FAT12 chain: entries are packed 12-bit values,
-/// two entries per three bytes.
+/// Where a RUSTFS partition landed in a disk image (Batch 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustfsPartitionInfo {
+    /// First sector of the RUSTFS partition.
+    pub first_lba: u64,
+    /// Last sector of the RUSTFS partition (inclusive).
+    pub last_lba: u64,
+    /// Sectors in the partition.
+    pub sectors: u64,
+    /// Total sectors of the grown disk image.
+    pub total_sectors: u64,
+    /// Total bytes of the grown disk image.
+    pub size_bytes: u64,
+}
+
+/// Append a RUSTFS partition to an existing GPT disk image
+/// (Batch 15): the disk the `bootloader` crate builds has one ESP
+/// spanning the whole usable disk, and no room for a second
+/// partition — so this grows the file, writes the rustfs image
+/// as a second partition right after the ESP, adds its GPT entry,
+/// and relocates the backup GPT to the new end.
+///
+/// Layout (all sectors, `old_total` = old image sectors):
+///
+/// ```text
+/// old: [protective MBR][GPT hdr][entries][ESP ...][backup entries][backup hdr]
+/// new: [protective MBR][GPT hdr][entries][ESP ...][RUSTFS partition][backup entries][backup hdr]
+/// ```
+///
+/// The new partition starts at `last_usable + 1` (where the old
+/// backup GPT lived — overwritten by rustfs data) and ends at
+/// `new_total - 34`; the ESP is untouched, so UEFI still boots
+/// from it, and the bootloader's own files never move.
+///
+/// Errors: not a GPT disk, a RUSTFS partition already present
+/// (appending twice would overwrite the first one), a rustfs
+/// image without the `RUSTFS1` magic or not a whole number of
+/// sectors, or unreadable files. The image file is only written
+/// after every check passes.
+pub fn append_rustfs_partition(
+    image_path: &Path,
+    rustfs_path: &Path,
+) -> Result<RustfsPartitionInfo, String> {
+    use rustos_storage::partition::{find_partition, parse_gpt, PartitionKind, GUID_RUSTFS};
+    let mut img = fs::read(image_path)
+        .map_err(|e| format!("cannot read {}: {}", image_path.display(), e))?;
+    if img.len() % SECTOR_SIZE != 0 || img.len() < 2 * SECTOR_SIZE {
+        return Err(format!("{}: not a whole number of sectors", image_path.display()));
+    }
+    if &img[SECTOR_SIZE..SECTOR_SIZE + 8] != b"EFI PART" {
+        return Err(format!(
+            "{}: not a GPT disk (no EFI PART header at LBA 1)",
+            image_path.display()
+        ));
+    }
+    // The primary header must validate (CRC) before it is trusted
+    // for the layout below; `parse_gpt` does that check.
+    let parts = parse_gpt(&img).map_err(|e| {
+        format!("{}: cannot parse GPT: {:?}", image_path.display(), e)
+    })?;
+    if find_partition(&parts, PartitionKind::RustFs).is_some() {
+        return Err(format!(
+            "{}: already has a RUSTFS partition (appending twice would overwrite it)",
+            image_path.display()
+        ));
+    }
+    let rustfs = fs::read(rustfs_path)
+        .map_err(|e| format!("cannot read {}: {}", rustfs_path.display(), e))?;
+    if rustfs.len() < 8 || &rustfs[0..7] != b"RUSTFS1" {
+        return Err(format!(
+            "{}: not a rustfs image (missing RUSTFS1 magic)",
+            rustfs_path.display()
+        ));
+    }
+    if rustfs.len() % SECTOR_SIZE != 0 {
+        return Err(format!(
+            "{}: rustfs image ({} bytes) is not a whole number of sectors",
+            rustfs_path.display(),
+            rustfs.len()
+        ));
+    }
+    let old_total = (img.len() / SECTOR_SIZE) as u64;
+    let rustfs_sectors = (rustfs.len() / SECTOR_SIZE) as u64;
+    let new_total = old_total + rustfs_sectors;
+    let new_last_usable = new_total - 34;
+    // Primary header fields (offsets into the LBA-1 header).
+    let hdr = &img[SECTOR_SIZE..2 * SECTOR_SIZE];
+    let entries_lba = get_u64(hdr, 72);
+    let num_entries = get_u32(hdr, 80) as usize;
+    let entry_size = get_u32(hdr, 84) as usize;
+    let last_usable = get_u64(hdr, 48);
+    // The new partition starts where the old backup GPT lived.
+    let first_lba = last_usable + 1;
+    let last_lba = new_last_usable;
+    if first_lba + rustfs_sectors - 1 != last_lba {
+        return Err(format!(
+            "rustfs image ({} sectors) does not fit the gap after the ESP ({} sectors)",
+            rustfs_sectors,
+            last_lba - first_lba + 1
+        ));
+    }
+    // Find the first empty GPT entry slot.
+    let entries_off = entries_lba as usize * SECTOR_SIZE;
+    let mut slot: Option<usize> = None;
+    for i in 0..num_entries {
+        let eoff = entries_off + i * entry_size;
+        if img[eoff..eoff + entry_size].iter().all(|&b| b == 0) {
+            slot = Some(i);
+            break;
+        }
+    }
+    let slot = slot.ok_or_else(|| "GPT entry array is full (no empty slot)".to_string())?;
+
+    // Grow the image (zero-filled) and write the rustfs bytes.
+    img.resize(new_total as usize * SECTOR_SIZE, 0);
+    let rstart = first_lba as usize * SECTOR_SIZE;
+    img[rstart..rstart + rustfs.len()].copy_from_slice(&rustfs);
+
+    // The entry array: copy the primary array, add the RUSTFS
+    // entry, recompute its CRC, write it to both locations.
+    let entries_len = num_entries * entry_size;
+    let mut entries = img[entries_off..entries_off + entries_len].to_vec();
+    {
+        let e = &mut entries[slot * entry_size..(slot + 1) * entry_size];
+        e[0..16].copy_from_slice(&GUID_RUSTFS);
+        e[16..32].copy_from_slice(&RUSTFS_UNIQUE_GUID);
+        put_u64(e, 32, first_lba);
+        put_u64(e, 40, last_lba);
+        put_u64(e, 48, 0); // attributes
+        let name_utf16: Vec<u8> =
+            "rustfs".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        e[56..56 + name_utf16.len()].copy_from_slice(&name_utf16);
+    }
+    let entries_crc = crc32_ieee(&entries);
+    img[entries_off..entries_off + entries_len].copy_from_slice(&entries);
+    let backup_entries_off = (new_total - 33) as usize * SECTOR_SIZE;
+    img[backup_entries_off..backup_entries_off + entries_len].copy_from_slice(&entries);
+
+    // Rewrite both headers (CRC over the first 92 bytes, with the
+    // CRC field itself zeroed while computing).
+    let make_header = |my_lba: u64, alt_lba: u64, part_lba: u64| -> Vec<u8> {
+        let mut h = vec![0u8; SECTOR_SIZE];
+        h[0..8].copy_from_slice(b"EFI PART");
+        put_u32(&mut h, 8, 0x0001_0000);
+        put_u32(&mut h, 12, 92);
+        put_u32(&mut h, 20, 0); // reserved
+        put_u64(&mut h, 24, my_lba);
+        put_u64(&mut h, 32, alt_lba);
+        put_u64(&mut h, 40, GPT_FIRST_USABLE_LBA);
+        put_u64(&mut h, 48, new_last_usable);
+        h[56..72].copy_from_slice(&ESP_UNIQUE_GUID);
+        put_u64(&mut h, 72, part_lba);
+        put_u32(&mut h, 80, num_entries as u32);
+        put_u32(&mut h, 84, entry_size as u32);
+        put_u32(&mut h, 88, entries_crc);
+        let crc = crc32_ieee(&h[..92]);
+        put_u32(&mut h, 16, crc);
+        h
+    };
+    let primary = make_header(1, new_total - 1, entries_lba);
+    img[SECTOR_SIZE..2 * SECTOR_SIZE].copy_from_slice(&primary);
+    let backup = make_header(new_total - 1, 1, new_total - 33);
+    let boff = (new_total - 1) as usize * SECTOR_SIZE;
+    img[boff..boff + SECTOR_SIZE].copy_from_slice(&backup);
+
+    // Self-check: the grown image must parse as GPT with the new
+    // partition present, before the file is written.
+    let parts = parse_gpt(&img).map_err(|e| format!("grown image fails GPT parse: {e:?}"))?;
+    let found = find_partition(&parts, PartitionKind::RustFs)
+        .ok_or_else(|| "grown image has no RUSTFS partition after append".to_string())?;
+    if found.first_lba != first_lba || found.last_lba != last_lba {
+        return Err(format!(
+            "grown image RUSTFS partition LBA mismatch: got {}-{}, want {}-{}",
+            found.first_lba, found.last_lba, first_lba, last_lba
+        ));
+    }
+    fs::write(image_path, &img).map_err(|e| {
+        format!("cannot write {}: {}", image_path.display(), e)
+    })?;
+    Ok(RustfsPartitionInfo {
+        first_lba,
+        last_lba,
+        sectors: rustfs_sectors,
+        total_sectors: new_total,
+        size_bytes: img.len() as u64,
+    })
+}
+
+/// Where a riscv64 disk image landed (Phase 5): a GPT disk with a
+/// single RUSTFS partition — no ESP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustfsDiskInfo {
+    /// First sector of the RUSTFS partition (always 34).
+    pub first_lba: u64,
+    /// Last sector of the RUSTFS partition (inclusive).
+    pub last_lba: u64,
+    /// Sectors in the partition.
+    pub sectors: u64,
+    /// Total sectors of the disk image.
+    pub total_sectors: u64,
+    /// Total bytes of the disk image.
+    pub size_bytes: u64,
+}
+
+/// Build a riscv64 disk image (Phase 5): a GPT disk whose only
+/// partition is the given RUSTFS image.
+///
+/// QEMU `virt` boots the kernel directly with `-kernel`, so the
+/// riscv disk needs no UEFI ESP — but it does need the RUSTFS
+/// partition with the same seed files as the x86 disk (the
+/// orchestrator builds the same `rustfs.img` for both). The
+/// layout is the GPT front (protective MBR + header + entries,
+/// 34 sectors), the partition, then the backup GPT (33 sectors):
+///
+/// ```text
+/// [protective MBR][GPT hdr][entries][RUSTFS partition][backup entries][backup hdr]
+///  0              1        2..33     34..34+N-1        34+N..34+N+31    34+N+32
+/// ```
+///
+/// For the 8 MiB `rustfs.img` the orchestrator builds, that is
+/// 34 + 16384 + 33 = 16451 sectors = 8,422,912 bytes, partition
+/// LBA 34–16417.
+///
+/// Errors: a rustfs image without the `RUSTFS1` magic or not a
+/// whole number of sectors, or unreadable files. The output file
+/// is only written after every check passes — and after a
+/// self-check parse (the built image must parse as GPT with the
+/// RUSTFS partition present, like `append_rustfs_partition`'s).
+pub fn build_rustfs_disk(
+    rustfs_path: &Path,
+    output_path: &Path,
+) -> Result<RustfsDiskInfo, String> {
+    use rustos_storage::partition::{find_partition, parse_gpt, PartitionKind, GUID_RUSTFS};
+    let rustfs = fs::read(rustfs_path)
+        .map_err(|e| format!("cannot read {}: {}", rustfs_path.display(), e))?;
+    if rustfs.len() < 8 || &rustfs[0..7] != b"RUSTFS1" {
+        return Err(format!(
+            "{}: not a rustfs image (missing RUSTFS1 magic)",
+            rustfs_path.display()
+        ));
+    }
+    if rustfs.len() % SECTOR_SIZE != 0 {
+        return Err(format!(
+            "{}: rustfs image ({} bytes) is not a whole number of sectors",
+            rustfs_path.display(),
+            rustfs.len()
+        ));
+    }
+    let rustfs_sectors = (rustfs.len() / SECTOR_SIZE) as u64;
+    let first_lba = GPT_FIRST_USABLE_LBA;
+    let last_lba = first_lba + rustfs_sectors - 1;
+    let total_sectors = last_lba + 1 + 33;
+    let mut img = vec![0u8; total_sectors as usize * SECTOR_SIZE];
+    write_protective_mbr(&mut img, total_sectors);
+    write_gpt_entries(
+        &mut img,
+        total_sectors,
+        RUSTFS_UNIQUE_GUID,
+        &[GptEntry {
+            type_guid: GUID_RUSTFS,
+            unique_guid: RUSTFS_UNIQUE_GUID,
+            first_lba,
+            last_lba,
+            name: "rustfs",
+        }],
+    );
+    let rstart = first_lba as usize * SECTOR_SIZE;
+    img[rstart..rstart + rustfs.len()].copy_from_slice(&rustfs);
+    // Self-check: the built image must parse as GPT with the
+    // RUSTFS partition present, before the file is written.
+    let parts = parse_gpt(&img).map_err(|e| format!("built image fails GPT parse: {e:?}"))?;
+    let found = find_partition(&parts, PartitionKind::RustFs)
+        .ok_or_else(|| "built image has no RUSTFS partition after build".to_string())?;
+    if found.first_lba != first_lba || found.last_lba != last_lba {
+        return Err(format!(
+            "built image RUSTFS partition LBA mismatch: got {}-{}, want {}-{}",
+            found.first_lba, found.last_lba, first_lba, last_lba
+        ));
+    }
+    fs::write(output_path, &img).map_err(|e| {
+        format!("cannot write {}: {}", output_path.display(), e)
+    })?;
+    Ok(RustfsDiskInfo {
+        first_lba,
+        last_lba,
+        sectors: rustfs_sectors,
+        total_sectors,
+        size_bytes: img.len() as u64,
+    })
+}
+
 fn fat12_next(fat: &[u8], cluster: u32) -> u32 {
     let off = cluster as usize + (cluster as usize) / 2;
     if off + 1 >= fat.len() {
@@ -742,6 +1077,7 @@ pub fn inspect_image(path: &Path) -> Result<ImageReport, String> {
             let start = get_u64(e, 32);
             let end = get_u64(e, 40);
             let is_esp = e[..16] == ESP_TYPE_GUID;
+            let is_rustfs = e[..16] == rustos_storage::partition::GUID_RUSTFS;
             if is_esp {
                 esp_start = start;
             }
@@ -751,6 +1087,8 @@ pub fn inspect_image(path: &Path) -> Result<ImageReport, String> {
                 end_lba: end,
                 type_desc: if is_esp {
                     "EFI System Partition".to_string()
+                } else if is_rustfs {
+                    "RUSTFS partition".to_string()
                 } else {
                     "unknown GPT partition".to_string()
                 },
@@ -1044,5 +1382,183 @@ mod tests {
         let _ = fs::remove_file(&kernel);
         let _ = fs::remove_file(&out);
         let _ = fs::remove_file(&out2);
+    }
+
+    /// Build a 1 MiB rustfs image seeded with one file, for the
+    /// append tests (Batch 15).
+    fn seed_rustfs(name: &str) -> PathBuf {
+        let p = tmp_path(name);
+        let mut fs = rustos_fs::Filesystem::create_mb(1).unwrap();
+        fs.write_file("/disk.txt", b"on the disk partition\n").unwrap();
+        fs::write(&p, fs.into_image()).unwrap();
+        p
+    }
+
+    #[test]
+    fn append_rustfs_grows_gpt_and_keeps_the_esp() {
+        // Batch 15: a GPT image (this crate's own builder, same
+        // layout as the bootloader crate's: ESP to last usable,
+        // backup GPT at the end) gains a RUSTFS partition after
+        // the ESP; the ESP still lists its kernel, and the new
+        // partition parses as RUSTFS with the seed file inside.
+        let kernel = dummy_kernel("k6.bin", 8192);
+        let out = tmp_path("disk6.img");
+        build_image(&ImageOptions {
+            kernel_path: kernel.clone(),
+            output_path: out.clone(),
+            size_mb: 16,
+            scheme: PartitionScheme::Gpt,
+        })
+        .unwrap();
+        let before = fs::read(&out).unwrap();
+        let old_total = (before.len() / SECTOR_SIZE) as u64;
+        let rustfs = seed_rustfs("rustfs6.img");
+        let info = append_rustfs_partition(&out, &rustfs).unwrap();
+        assert_eq!(info.sectors, 2048); // 1 MiB
+        assert_eq!(info.first_lba, old_total - 33);
+        assert_eq!(info.last_lba, info.first_lba + 2047);
+        assert_eq!(info.total_sectors, old_total + 2048);
+        assert_eq!(info.size_bytes, info.total_sectors * 512);
+        // The ESP is byte-identical: the bootloader's files never
+        // moved, so UEFI still boots from it. (The primary GPT
+        // header + entries do change — new backup location, new
+        // entry — so the comparison starts at the ESP itself.)
+        let after = fs::read(&out).unwrap();
+        let esp_off = ESP_START_LBA as usize * SECTOR_SIZE;
+        let esp_end = (old_total as usize - 33) * SECTOR_SIZE;
+        assert_eq!(&after[esp_off..esp_end], &before[esp_off..esp_end]);
+        // Inspect: two partitions, ESP + RUSTFS, kernel still listed.
+        let rep = inspect_image(&out).unwrap();
+        assert_eq!(rep.partitions.len(), 2);
+        assert_eq!(rep.partitions[0].type_desc, "EFI System Partition");
+        assert_eq!(rep.partitions[1].type_desc, "RUSTFS partition");
+        assert_eq!(rep.partitions[1].start_lba, info.first_lba);
+        assert_eq!(rep.partitions[1].end_lba, info.last_lba);
+        assert_eq!(rep.esp_files.len(), 1);
+        // The partition parses through the kernel's own parser
+        // (rustos-storage) and holds the seeded file.
+        let parts = rustos_storage::partition::parse_gpt(&after).unwrap();
+        let found = rustos_storage::partition::find_partition(
+            &parts,
+            rustos_storage::partition::PartitionKind::RustFs,
+        )
+        .unwrap();
+        assert_eq!(found.first_lba, info.first_lba);
+        let part_bytes =
+            &after[info.first_lba as usize * SECTOR_SIZE..(info.last_lba as usize + 1) * SECTOR_SIZE];
+        assert_eq!(&part_bytes[0..7], b"RUSTFS1");
+        let fs = rustos_fs::Filesystem::open(part_bytes.to_vec()).unwrap();
+        assert_eq!(fs.read_file("/disk.txt").unwrap(), b"on the disk partition\n");
+        // A second append is refused: it would overwrite the first.
+        assert!(append_rustfs_partition(&out, &rustfs).is_err());
+        let _ = fs::remove_file(&kernel);
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_file(&rustfs);
+    }
+
+    #[test]
+    fn append_rustfs_rejects_mbr_bad_magic_and_bad_rustfs() {
+        let kernel = dummy_kernel("k7.bin", 1024);
+        let mbr = tmp_path("disk7.img");
+        build_image(&ImageOptions {
+            kernel_path: kernel.clone(),
+            output_path: mbr.clone(),
+            size_mb: 16,
+            scheme: PartitionScheme::Mbr,
+        })
+        .unwrap();
+        let rustfs = seed_rustfs("rustfs7.img");
+        assert!(append_rustfs_partition(&mbr, &rustfs).is_err());
+        // Bad rustfs magic.
+        let bad = tmp_path("bad-rustfs.img");
+        fs::write(&bad, vec![0u8; 1024 * 1024]).unwrap();
+        let gpt = tmp_path("disk7b.img");
+        build_image(&ImageOptions {
+            kernel_path: kernel.clone(),
+            output_path: gpt.clone(),
+            size_mb: 16,
+            scheme: PartitionScheme::Gpt,
+        })
+        .unwrap();
+        assert!(append_rustfs_partition(&gpt, &bad).is_err());
+        // Rustfs image not a whole number of sectors.
+        let odd = tmp_path("odd-rustfs.img");
+        let mut img = fs::read(&rustfs).unwrap();
+        img.truncate(img.len() - 100);
+        fs::write(&odd, &img).unwrap();
+        assert!(append_rustfs_partition(&gpt, &odd).is_err());
+        // Missing files.
+        assert!(append_rustfs_partition(&tmp_path("nope.img"), &rustfs).is_err());
+        assert!(append_rustfs_partition(&gpt, &tmp_path("nope.img")).is_err());
+        let _ = fs::remove_file(&kernel);
+        let _ = fs::remove_file(&mbr);
+        let _ = fs::remove_file(&gpt);
+        let _ = fs::remove_file(&rustfs);
+        let _ = fs::remove_file(&bad);
+        let _ = fs::remove_file(&odd);
+    }
+
+    #[test]
+    fn rustfs_disk_is_gpt_with_one_rustfs_partition() {
+        // Phase 5: a 1 MiB rustfs image becomes a GPT disk with a
+        // single RUSTFS partition — no ESP, partition at LBA 34,
+        // backup GPT at the end. The layout math: 34 + 2048 + 33
+        // = 2115 sectors.
+        use rustos_storage::partition::{find_partition, parse_gpt, PartitionKind};
+        let rustfs = seed_rustfs("rustfs-disk.img");
+        let out = tmp_path("disk-riscv.img");
+        let info = build_rustfs_disk(&rustfs, &out).unwrap();
+        assert_eq!(info.first_lba, 34);
+        assert_eq!(info.last_lba, 34 + 2048 - 1);
+        assert_eq!(info.sectors, 2048);
+        assert_eq!(info.total_sectors, 2115);
+        assert_eq!(info.size_bytes, 2115 * 512);
+        let img = fs::read(&out).unwrap();
+        assert_eq!(img.len(), 2115 * 512);
+        // Protective MBR + GPT header signature.
+        assert_eq!(img[510], 0x55);
+        assert_eq!(img[511], 0xAA);
+        assert_eq!(&img[512..520], b"EFI PART");
+        assert_eq!(&img[(2115 - 1) * 512..(2115 - 1) * 512 + 8], b"EFI PART");
+        // The partition parses as GPT with one RUSTFS entry, and
+        // its bytes are the rustfs image (magic + seed file).
+        let parts = parse_gpt(&img).unwrap();
+        assert_eq!(parts.len(), 1);
+        let part = find_partition(&parts, PartitionKind::RustFs).unwrap();
+        assert_eq!(part.first_lba, 34);
+        assert_eq!(part.last_lba, 2081);
+        let start = 34 * 512;
+        assert_eq!(&img[start..start + 7], b"RUSTFS1");
+        let fs = rustos_fs::Filesystem::open(img[start..start + 2048 * 512].to_vec()).unwrap();
+        assert_eq!(fs.read_file("/disk.txt").unwrap(), b"on the disk partition\n");
+        // And the inspector agrees: one partition, no ESP files.
+        let rep = inspect_image(&out).unwrap();
+        assert_eq!(rep.partitions.len(), 1);
+        assert_eq!(rep.partitions[0].start_lba, 34);
+        assert!(rep.esp_files.is_empty());
+        let _ = fs::remove_file(&rustfs);
+        let _ = fs::remove_file(&out);
+    }
+
+    #[test]
+    fn rustfs_disk_rejects_bad_images() {
+        // Bad magic, odd size, missing files — all rejected, and
+        // the output file is not created.
+        let bad = tmp_path("bad2-rustfs.img");
+        fs::write(&bad, vec![0u8; 1024 * 1024]).unwrap();
+        let out = tmp_path("disk-riscv2.img");
+        assert!(build_rustfs_disk(&bad, &out).is_err());
+        assert!(!out.exists());
+        let rustfs = seed_rustfs("rustfs-disk2.img");
+        let mut img = fs::read(&rustfs).unwrap();
+        img.truncate(img.len() - 100);
+        let odd = tmp_path("odd2-rustfs.img");
+        fs::write(&odd, &img).unwrap();
+        assert!(build_rustfs_disk(&odd, &out).is_err());
+        assert!(!out.exists());
+        assert!(build_rustfs_disk(&tmp_path("nope.img"), &out).is_err());
+        let _ = fs::remove_file(&bad);
+        let _ = fs::remove_file(&rustfs);
+        let _ = fs::remove_file(&odd);
     }
 }
